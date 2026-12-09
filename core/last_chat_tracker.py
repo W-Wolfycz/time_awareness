@@ -124,11 +124,17 @@ class LastChatTracker:
         if not entry:
             return ""
         parts = []
-        if entry.get("user"):
-            parts.append(f"用户 {self._relative(entry['user'], now)}")
-        if entry.get("ai"):
-            parts.append(f"AI {self._relative(entry['ai'], now)}")
-        return " · ".join(parts) if parts else ""
+        for label, key in (("用户", "user"), ("AI", "ai")):
+            raw = entry.get(key)
+            if not raw:
+                continue
+            relative = self._relative(raw, now)
+            if not relative:
+                # 时间戳损坏：丢掉该段，别在注入里留「用户  ·」这种残片
+                logger.debug(f"{tag()} 上次对话时间戳不可解析（{key}），该段已省略")
+                continue
+            parts.append(f"{label} {relative}")
+        return " · ".join(parts)
 
     @staticmethod
     def _relative(iso_str: str, now: datetime.datetime) -> str:

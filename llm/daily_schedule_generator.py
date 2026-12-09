@@ -39,7 +39,6 @@ def empty_boundary() -> dict:
         "physical_state": None,
         "daily_theme": None,
         "daily_style": None,
-        "unfinished_plans": None,
     }
 
 # 情绪维度已交由好感插件管理，模型若输出则校验时明确拒绝而非静默接受。
@@ -111,9 +110,7 @@ def _validate_boundary_state(value: Any) -> dict:
         key = _BOUNDARY_ALIASES.get(key, key)
         normalized[key] = raw_value
 
-    allowed = _BOUNDARY_STATE_NUMERIC_KEYS | _BOUNDARY_STATE_STRING_KEYS | {
-        "unfinished_plans"
-    }
+    allowed = _BOUNDARY_STATE_NUMERIC_KEYS | _BOUNDARY_STATE_STRING_KEYS
     if set(normalized) - allowed:
         unknown = ", ".join(sorted(set(normalized) - allowed))
         raise ScheduleValidationError(f"boundary_state 含未知字段：{unknown}")
@@ -140,19 +137,6 @@ def _validate_boundary_state(value: Any) -> dict:
                 field=f"boundary_state.{key}",
                 max_length=max_length,
             )
-    if "unfinished_plans" in normalized and normalized["unfinished_plans"] is not None:
-        plans = normalized["unfinished_plans"]
-        if not isinstance(plans, list):
-            raise ScheduleValidationError("unfinished_plans 必须是数组")
-        if len(plans) > 8:
-            raise ScheduleValidationError("unfinished_plans 超出 8 项上限")
-        # 空数组是「显式清空」，不得与「键缺失」混同（否则昨日计划被错误继承）。
-        cleaned = []
-        for index, plan in enumerate(plans):
-            cleaned.append(
-                _clean_text(plan, field=f"unfinished_plans[{index}]", max_length=60)
-            )
-        result["unfinished_plans"] = cleaned
     return result
 
 
@@ -166,7 +150,9 @@ class PlanningResult:
 def parse_daily_schedule_json(text: str) -> list[dict]:
     """解析基础数组协议输出；只接受协议字段、日内非跨午夜且互不重叠的时段。"""
     try:
-        data = parse_json_response(text, require_closed_fence=True)
+        data = parse_json_response(
+            text, allow_embedded_array=True, require_closed_fence=True
+        )
     except ValueError as exc:
         raise ScheduleValidationError("输出不是合法 JSON") from exc
     if not isinstance(data, list):
@@ -202,18 +188,18 @@ def _candidate_summary(candidate: dict, index: int) -> dict:
 
 # 候选不携带日界状态（Step1 边界是候选共享参考）；文本维度关键词归一化匹配，数值维度只在耗尽区间启用粗粒度规则，缺失一律中性 0.5。
 
+# state/name 已禁写活动，只能按状态语气判断：低调 = 低耗/疲惫/沉默，高调 = 亢奋/干劲/话多。
+_STATE_HIGH_KEYWORDS = (
+    "亢奋", "精力充沛", "精力过剩", "精神饱满", "干劲", "来劲", "兴致", "话多", "话密",
+    "活跃", "坐不住", "不想睡", "思路飞快", "利落", "干脆", "轻快", "雀跃",
+)
+_STATE_LOW_KEYWORDS = (
+    "乏", "困", "倦", "疲", "涣散", "走神", "发沉", "发涩", "迟钝", "慢半拍",
+    "不想说话", "不想动", "硬撑", "透支", "敷衍", "含糊", "发闷", "提不起", "低耗",
+    "蔫", "眯", "迟钝", "松脱", "钝",
+)
 _RECOVERY_KEYWORDS = (
-    "睡眠", "午休", "小憩", "休息", "放松", "独处", "静养", "冥想",
-    "打盹", "歇", "疗养", "休整", "安静", "散步",
-)
-_DEMAND_KEYWORDS = (
-    "训练", "执勤", "巡逻", "战斗", "任务", "工作", "会议", "学习", "作业",
-    "加班", "冲刺", "演习", "值班", "运动", "健身", "跑步", "创作", "写作",
-    "备课", "研究", "项目", "高强度", "忙碌", "专注",
-)
-_SOCIAL_KEYWORDS = (
-    "社交", "聚会", "聊天", "团建", "会客", "拜访", "接待", "约会",
-    "陪伴", "群聊", "见面", "出门",
+    "睡", "眠", "休", "放松", "缓", "松", "静", "安静", "发呆", "补觉",
 )
 _LOW_THEME_KEYWORDS = (
     "低能量", "恢复", "休息", "放松", "休整", "调养", "疗愈", "悠闲",
@@ -228,6 +214,8 @@ _PHYSICAL_STRESS_KEYWORDS = (
 _DEPLETED_LOW = 40.0
 # sleep_debt 高于此视为高睡眠债
 _SLEEP_DEBT_HIGH = 60.0
+# 正向维度高于此视为当天精力充足（低耗语气与之矛盾）
+_ENERGIZED_HIGH = 75.0
 
 
 def _slot_minutes(slot: dict) -> tuple[int, int] | None:
@@ -244,13 +232,15 @@ def _slot_minutes(slot: dict) -> tuple[int, int] | None:
     return start, end
 
 
-def _slot_demand(slot: dict) -> int:
-    """粗粒度时段消耗分类：-1 恢复 / 0 中性 / +1 高消耗。"""
+def _slot_tone(slot: dict) -> int:
+    """时段语气分类：-1 低耗/恢复 / 0 中性 / +1 亢奋高调。"""
     text = f"{slot.get('name', '')} {slot.get('state', '')}"
-    if any(keyword in text for keyword in _RECOVERY_KEYWORDS):
-        return -1
-    if any(keyword in text for keyword in _DEMAND_KEYWORDS):
+    if any(keyword in text for keyword in _STATE_HIGH_KEYWORDS):
         return 1
+    if any(keyword in text for keyword in _RECOVERY_KEYWORDS) or any(
+        keyword in text for keyword in _STATE_LOW_KEYWORDS
+    ):
+        return -1
     return 0
 
 
@@ -272,38 +262,9 @@ def _aggregate_fraction(slots: list[dict], predicate) -> float:
     return matched / total if total > 0 else 0.0
 
 
-def _aggregate_demand_fraction(slots: list[dict]) -> float:
-    """高消耗时段覆盖分钟数 / 全部覆盖分钟数（0..1）。"""
-    return _aggregate_fraction(slots, lambda slot: _slot_demand(slot) == 1)
-
-
-def _aggregate_social_fraction(slots: list[dict]) -> float:
-    """社交类时段覆盖分钟数 / 全部覆盖分钟数（0..1）。"""
-    return _aggregate_fraction(
-        slots,
-        lambda slot: any(
-            keyword in f"{slot.get('name', '')} {slot.get('state', '')}"
-            for keyword in _SOCIAL_KEYWORDS
-        ),
-    )
-
-
-def _plan_covered(plan: str, slots: list[dict]) -> bool:
-    """未完成计划是否在候选日程中被显式安排（完整或 ≥2 字连续片段）。"""
-    normalized = " ".join(str(plan or "").split()).strip()
-    if not normalized:
-        return False
-    text = " ".join(
-        f"{slot.get('name', '')} {slot.get('state', '')}"
-        for slot in slots or []
-    )
-    if normalized in text:
-        return True
-    if len(normalized) >= 2:
-        for index in range(len(normalized) - 1):
-            if normalized[index:index + 2] in text:
-                return True
-    return False
+def _aggregate_tone_fraction(slots: list[dict], tone: int) -> float:
+    """指定语气（+1 高调 / -1 低耗）时段的覆盖分钟占比（0..1）。"""
+    return _aggregate_fraction(slots, lambda slot: _slot_tone(slot) == tone)
 
 
 def _resolve_boundary_reference(
@@ -326,12 +287,18 @@ def _resolve_boundary_reference(
 
 
 def _boundary_continuity_penalty(slots: list[dict], boundary: dict) -> float:
-    """候选日程 ↔ 日界状态的连续性惩罚（0..1，8 维度等权平均，越低越连续）。"""
+    """候选日程 ↔ 日界状态的连续性惩罚（0..1，各维度等权平均，越低越连续）。"""
     if not isinstance(boundary, dict) or not boundary:
         return 0.5
 
-    demand = _aggregate_demand_fraction(slots)
-    social = _aggregate_social_fraction(slots)
+    high_tone = _aggregate_tone_fraction(slots, 1)
+    low_tone = _aggregate_tone_fraction(slots, -1)
+    has_tone = (high_tone + low_tone) > 0
+    if not has_tone:
+        # 没有语气证据时按中性处理，不能当成「完全不矛盾」
+        logger.debug(f"{tag()} 连续性评分未命中任何状态语气词，语气项按中性处理")
+    high_metric = high_tone if has_tone else 0.5
+    low_metric = low_tone if has_tone else 0.5
 
     penalties: list[float] = []
     for key, inverted in (
@@ -345,16 +312,24 @@ def _boundary_continuity_penalty(slots: list[dict], boundary: dict) -> float:
         if value is None:
             penalties.append(0.5)
             continue
-        depleted = (
-            value >= _SLEEP_DEBT_HIGH if inverted else value <= _DEPLETED_LOW
-        )
-        penalties.append(social if (depleted and key == "social_energy") else (demand if depleted else 0.5))
+        if inverted:
+            # sleep_debt：越高越糟，写得太亢奋与高睡眠债矛盾
+            penalties.append(high_metric if value >= _SLEEP_DEBT_HIGH else 0.5)
+            continue
+        if value <= _DEPLETED_LOW:
+            # 当天已耗尽，却通篇亢奋高调 → 矛盾
+            penalties.append(high_metric)
+        elif value >= _ENERGIZED_HIGH:
+            # 当天精力充足，却通篇低耗沉默 → 同样不连续
+            penalties.append(low_metric)
+        else:
+            penalties.append(0.5)
 
     theme = str(boundary.get("daily_theme") or "").strip()
     if theme and any(keyword in theme for keyword in _LOW_THEME_KEYWORDS):
-        theme_conflict = demand
+        theme_conflict = high_metric
     elif theme and any(keyword in theme for keyword in _HIGH_THEME_KEYWORDS):
-        theme_conflict = 1.0 - demand
+        theme_conflict = low_metric
     else:
         theme_conflict = 0.5
 
@@ -362,18 +337,11 @@ def _boundary_continuity_penalty(slots: list[dict], boundary: dict) -> float:
     if physical and any(
         keyword in physical for keyword in _PHYSICAL_STRESS_KEYWORDS
     ):
-        physical_conflict = demand
+        physical_conflict = high_metric
     else:
         physical_conflict = 0.5
 
-    unfinished = boundary.get("unfinished_plans")
-    if isinstance(unfinished, list) and unfinished:
-        covered = sum(1 for plan in unfinished if _plan_covered(plan, slots))
-        unfinished_conflict = 1.0 - (covered / len(unfinished))
-    else:
-        unfinished_conflict = 0.5
-
-    penalties.extend((theme_conflict, physical_conflict, unfinished_conflict))
+    penalties.extend((theme_conflict, physical_conflict))
     return sum(penalties) / len(penalties)
 
 
@@ -463,7 +431,7 @@ async def evaluate_boundary(
     prompt: str,
     max_attempts: int = 0,
 ) -> dict:
-    """Step1：评估当日初始日界状态（8 维度，别名归一化，稀疏输出）。"""
+    """Step1：评估当日初始日界状态（8 维度，别名归一化；提示词要求全量输出，缺字段时用上次值兜底并记日志）。"""
     response = await context.llm_generate(
         chat_provider_id=provider_id,
         prompt=prompt,
@@ -552,5 +520,6 @@ async def select_candidate_with_llm(
             )
             return choice
         return -1
-    except Exception:
+    except Exception as exc:
+        logger.debug(f"{tag()} 候选评选解析失败（{type(exc).__name__}），按未选中处理")
         return -1

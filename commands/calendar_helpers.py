@@ -7,15 +7,14 @@ from ..core.builtin_events import (
     CATEGORY_SOLAR_TERM,
     CATEGORY_TRADITIONAL,
 )
-from ..core.calendar_store import REPEAT_FOREVER, REPEAT_NONE
+from ..core.calendar_store import REPEAT_FOREVER, normalize_repeat
 
 
-def describe_repeat(repeat: int) -> str:
-    if repeat == REPEAT_FOREVER:
+def describe_repeat(repeat) -> str:
+    """repeat 展示文案：永久 →「每年」，其余（仅当年 / 非法值）→「仅当年」。"""
+    if normalize_repeat(repeat) == REPEAT_FOREVER:
         return "（每年）"
-    if repeat == REPEAT_NONE:
-        return ""
-    return f"（连续 {repeat + 1} 年）"
+    return "（仅当年）"
 
 
 def category_short_tag(category: str) -> str:

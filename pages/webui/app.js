@@ -522,8 +522,9 @@ function showDayModal(year, month, day, events) {
         const tag = e.source === 'builtin'
           ? '<span class="badge">内置</span>'
           : '<span class="badge badge-primary">自定义</span>';
-        const repeat = (e.repeat !== undefined && e.repeat !== 0)
-          ? ` <span class="badge badge-warning">重复 ${escapeHtml(String(e.repeat))}</span>` : '';
+        const repeat = e.repeat === -1
+          ? ' <span class="badge badge-warning">每年</span>'
+          : (e.repeat === 0 ? ' <span class="badge">仅当年</span>' : '');
         return `<div style="margin-bottom: 8px;">${tag}${repeat} <strong>${escapeHtml(e.text)}</strong></div>`;
       }).join('');
   document.getElementById('day-modal-body').innerHTML = body;
@@ -910,11 +911,8 @@ function renderScheduleCards() {
   const themeText = theme.archetype || Object.values(theme).filter(Boolean).join(' · ') || '—';
   const boundary = detail.boundary_state || {};
   const themePart = boundary.daily_theme || themeText || '—';
-  const unfinished = Array.isArray(boundary.unfinished_plans) && boundary.unfinished_plans.length
-    ? `<div class="boundary-plans">待办：${escapeHtml(boundary.unfinished_plans.join(' · '))}</div>`
-    : '';
   const themeHtml = boundary.daily_theme || themeText
-    ? `<div class="schedule-boundary">今日主题：${escapeHtml(themePart)}</div>${unfinished}`
+    ? `<div class="schedule-boundary">今日主题：${escapeHtml(themePart)}</div>`
     : '';
   const infoLines = [
     `生成日期：${escapeHtml(detail.generated_at ? String(detail.generated_at).slice(0, 10) : '—')}`,

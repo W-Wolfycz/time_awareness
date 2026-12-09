@@ -32,6 +32,13 @@ from .services.adaptive_policy import (
 )
 from .services.calendar_runtime_service import CalendarRuntimeService
 from .services.daily_schedule_admin_service import DailyScheduleAdminService
+from .services.calendar_tool_service import (
+    TOOL_ARG_NAMES as CALENDAR_TOOL_ARG_NAMES,
+    TOOL_DESCRIPTION as CALENDAR_TOOL_DESCRIPTION,
+    TOOL_NAME as CALENDAR_TOOL_NAME,
+    TOOL_PARAMETERS as CALENDAR_TOOL_PARAMETERS,
+    CalendarToolService,
+)
 from .services.daily_schedule_tool_service import (
     TOOL_ARG_NAMES,
     TOOL_DESCRIPTION,
@@ -124,6 +131,17 @@ class TimeAwarenessPlugin(Star):
             description=TOOL_DESCRIPTION,
             parameters=TOOL_PARAMETERS,
             handler=self._handle_schedule_tool,
+        )
+        # 「记下某个日子」工具后端：写入日历事项（长期数据），由角色自行判断何时记
+        self.calendar_tool = CalendarToolService(
+            config=self.config,
+            calendar_manager=self.calendar_manager,
+        )
+        self._calendar_tool = FunctionTool(
+            name=CALENDAR_TOOL_NAME,
+            description=CALENDAR_TOOL_DESCRIPTION,
+            parameters=CALENDAR_TOOL_PARAMETERS,
+            handler=self._handle_calendar_tool,
         )
         self.calendar_runtime = CalendarRuntimeService(
             calendar_store=self.calendar_store,
@@ -349,8 +367,9 @@ class TimeAwarenessPlugin(Star):
                 logger.warning(f"{tag(event)} ⚠️ 动态时间上下文构建失败: {e}")
             try:
                 self._inject_schedule_tool(event, req)
+                self._inject_calendar_tool(event, req)
             except Exception as e:
-                logger.warning(f"{tag(event)} ⚠️ AI 改写日程工具注入失败: {e}")
+                logger.warning(f"{tag(event)} ⚠️ AI 工具注入失败: {e}")
         except Exception as e:
             logger.error(f"{tag(event)} ❌ on_llm_request 注入失败: {e}")
 
@@ -380,6 +399,31 @@ class TimeAwarenessPlugin(Star):
         except Exception as exc:
             logger.error(f"{tag(event)} ❌ AI 改写日程工具异常: {type(exc).__name__}")
             return "工具执行异常，本次未做任何修改。"
+
+    def _inject_calendar_tool(self, event: AstrMessageEvent, req: ProviderRequest) -> None:
+        """按配置把「记下某个日子」工具注入本轮请求；未开启时保持不可见。"""
+        if not self.calendar_tool.available():
+            return
+        toolset = req.func_tool
+        if toolset is None:
+            toolset = ToolSet()
+            req.func_tool = toolset
+        add_tool = getattr(toolset, "add_tool", None)
+        if not callable(add_tool):
+            logger.warning(f"{tag(event)} ⚠️ func_tool 不是 ToolSet，日历工具注入跳过")
+            return
+        add_tool(self._calendar_tool)
+
+    async def _handle_calendar_tool(self, event: AstrMessageEvent, **kwargs) -> str:
+        """LLM 工具入口：只透传已知参数，任何异常都转成可读结果。"""
+        # 只透传模型真的给了的参数：缺省值（如 yearly=True）由服务层决定，
+        # 显式塞 None 会把默认值覆盖掉
+        payload = {name: kwargs[name] for name in CALENDAR_TOOL_ARG_NAMES if name in kwargs}
+        try:
+            return await self.calendar_tool.handle(event=event, **payload)
+        except Exception as exc:
+            logger.error(f"{tag(event)} ❌ 日历工具异常: {type(exc).__name__}")
+            return "工具执行异常，本次没有写入。"
 
     @filter.after_message_sent()
     async def _record_ai_sent_time(self, event: AstrMessageEvent):

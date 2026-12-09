@@ -6,7 +6,7 @@ from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 from ..core.calendar_manager import CalendarManager
-from ..core.calendar_store import REPEAT_FOREVER
+from ..core.calendar_store import REPEAT_FOREVER, REPEAT_NONE
 from ..llm.calendar_generator import (
     DEFAULT_MAX_GENERATE,
     build_system_prompt,
@@ -24,6 +24,25 @@ from .calendar_helpers import (
     parse_event_date,
     parse_year_month,
 )
+
+
+# /calendar add 的 repeat 位置参数：只有「每年」与「仅当年」两档。
+# 9 是历史上的永久写法，继续接受；1-4（从基准年起再额外重复 N 年）已取消，不再识别。
+_REPEAT_INPUTS = {
+    "每年": REPEAT_FOREVER,
+    "永久": REPEAT_FOREVER,
+    "-1": REPEAT_FOREVER,
+    "9": REPEAT_FOREVER,
+    "当年": REPEAT_NONE,
+    "仅当年": REPEAT_NONE,
+    "0": REPEAT_NONE,
+}
+REPEAT_INPUT_HINT = "每年/永久/-1 或 当年/仅当年/0"
+
+
+def _parse_repeat_input(token: str) -> int | None:
+    """把命令行 repeat 参数解析为 ``-1`` / ``0``；不认识的写法返回 None。"""
+    return _REPEAT_INPUTS.get(str(token or "").strip())
 
 
 class CalendarCommands:
@@ -66,14 +85,13 @@ class CalendarCommands:
             "- YYYY-MM-DD（如 2026-06-24）\n"
             "- MM-DD（如 06-24，自动补当前年份）\n"
             "\n"
-            "重复参数（可选）：\n"
-            "- 0  = 仅当年（默认）\n"
-            "- 1-4 = 从基准年起连续 N+1 年\n"
-            "- 9  = 永久每年重复\n"
+            "重复参数（可选，只有两档）：\n"
+            "- 每年 / 永久 / -1 = 每年这一天都出现\n"
+            "- 当年 / 仅当年 / 0 = 只在指定年份出现（默认）\n"
             "\n"
             "示例：\n"
             "/calendar add 2026-06-24 测试事件\n"
-            "/calendar add 06-24 9 每年生日\n"
+            "/calendar add 06-24 每年 生日\n"
             "/calendar del abc12345  — 按 id 删除用户事件\n"
             "\n"
             "内置现实日历事件（默认开法定/传统/节气，关政治/国际）：\n"
@@ -167,31 +185,24 @@ class CalendarCommands:
         if not date_str:
             return (
                 "用法：/calendar add <日期> [重复] <标题>\n"
-                "日期：YYYY-MM-DD 或 MM-DD；重复：0(默认)/1-4/9(永久)\n"
+                f"日期：YYYY-MM-DD 或 MM-DD；重复：{REPEAT_INPUT_HINT}（默认仅当年）\n"
                 "示例：/calendar add 2026-06-24 测试事件\n"
-                "      /calendar add 06-24 9 每年生日"
+                "      /calendar add 06-24 每年 生日"
             )
 
-        repeat = 0
+        repeat = REPEAT_NONE
         if title:
-            try:
-                repeat_value = int(repeat_or_title)
-            except ValueError:
-                return f"重复参数必须是整数（0/1-4/9），收到：{repeat_or_title}"
-            if repeat_value == 9:
-                repeat = REPEAT_FOREVER
-            elif 0 <= repeat_value <= 4:
-                repeat = repeat_value
-            else:
-                return f"重复参数越界：{repeat_value}（应为 0/1-4/9）"
+            parsed_repeat = _parse_repeat_input(repeat_or_title)
+            if parsed_repeat is None:
+                return (
+                    f"重复参数只支持「{REPEAT_INPUT_HINT}」，收到：{repeat_or_title}。"
+                    "没有「连续 N 年」这一档。"
+                )
+            repeat = parsed_repeat
             final_title = title
         elif repeat_or_title:
-            # 第二个参数可能是「忘了写标题的重复参数」：纯数字且取值合法时明确报错而非静默建数字标题
-            try:
-                repeat_value = int(repeat_or_title)
-            except ValueError:
-                repeat_value = -1
-            if repeat_value == 9 or 0 <= repeat_value <= 4:
+            # 第二个参数可能是「忘了写标题的重复参数」：能识别成重复写法时明确报错而非静默建标题
+            if _parse_repeat_input(repeat_or_title) is not None:
                 return (
                     f"检测到重复参数 {repeat_or_title} 但缺少标题。用法："
                     "/calendar add <日期> [重复] <标题>"
@@ -222,8 +233,8 @@ class CalendarCommands:
             return "添加失败，请检查参数或日志。"
         return (
             f"已添加 #{event['id'][:8]}：{event['text']}"
-            f"（{event['year']}-{event['month']:02d}-{event['day']:02d}"
-            f"{describe_repeat(event['repeat'])}）"
+            f"（{event['year']}-{event['month']:02d}-{event['day']:02d}）"
+            f"{describe_repeat(event['repeat'])}"
         )
 
     def delete(self, event_id: str) -> str:

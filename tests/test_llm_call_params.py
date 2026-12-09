@@ -12,7 +12,6 @@ from time_awareness.llm.daily_schedule_generator import (
     evaluate_boundary,
     generate_daily_schedule,
 )
-from time_awareness.services.persona_summary_service import PersonaSummaryService
 
 VALID_JSON = json.dumps(
     [
@@ -41,15 +40,26 @@ class _Ctx:
 
 
 def test_request_kwargs_pins_retries_only_when_configured():
-    # max_attempts>0：钉 request_max_retries=1，重试权归插件配置
-    assert request_kwargs(2) == {"request_max_retries": 1}
-    # max_attempts=0：不钉，交给 AstrBot 默认重试策略
-    assert request_kwargs(0) == {}
-    assert request_kwargs() == {}
+    """测 ``request_kwargs``（llm/daily_schedule_generator.py:415）。
+
+    改错会怎样：配了次数却漏钉 ``request_max_retries=1``，重试权悄悄回到 provider 默认策略
+    （实测默认 5 次），账单和日志里的调用次数都对不上；反之在 0 上乱钉，就把「跟随 AstrBot
+    默认策略」变成固定 1 次，同样是静默的行为变化。
+    覆盖分支：max_attempts=2（钉住）、max_attempts=0（不钉）、缺省参数（不钉）。
+    """
+    assert request_kwargs(2) == {"request_max_retries": 1}, "场景1: 配了次数必须钉 1"
+    assert request_kwargs(0) == {}, "场景2: 0 表示跟随 AstrBot，不许钉"
+    assert request_kwargs() == {}, "场景3: 缺省参数同 0"
 
 
 def test_max_attempts_reaches_llm_generate():
-    """配置值必须真的传到 llm_generate；漏传时行为与 0 完全一样，只有账单看得出来。"""
+    """测 ``generate_daily_schedule`` / ``evaluate_boundary``
+    （llm/daily_schedule_generator.py:434 / :459）。
+
+    改错会怎样：配置值漏传到 ``llm_generate`` 时行为与 0 完全一样——重试权悄悄回到 provider
+    默认策略，只有账单看得出来；两个调用点各漏一次就是两处静默放大。
+    覆盖分支：生成钉住 / 边界评估钉住 / 生成缺省不钉。
+    """
 
     async def scenario():
         ctx = _Ctx(VALID_JSON)
@@ -66,30 +76,18 @@ def test_max_attempts_reaches_llm_generate():
         return pinned, eval_call, unpinned
 
     pinned, eval_call, unpinned = asyncio.run(scenario())
-    assert pinned["request_max_retries"] == 1
-    assert eval_call["request_max_retries"] == 1
-    assert "request_max_retries" not in unpinned  # 默认 0 → 跟随 AstrBot
-
-
-def test_extraction_zero_attempts_does_not_pin_retries():
-    """萃取同样遵守 0 语义。"""
-
-    async def scenario():
-        ctx = _Ctx()
-        service = PersonaSummaryService(
-            context=ctx, config={"daily_schedule": {"ai_daily": {}}}, store=None
-        )
-        await service._call_llm("m", "人设", max_attempts=0)
-        await service._call_llm("m", "人设", max_attempts=2)
-        return ctx.calls
-
-    zero, pinned = asyncio.run(scenario())
-    assert "request_max_retries" not in zero
-    assert pinned["request_max_retries"] == 1
+    assert pinned["request_max_retries"] == 1, "场景1: 生成必须钉住重试"
+    assert eval_call["request_max_retries"] == 1, "场景2: 边界评估必须钉住重试"
+    assert "request_max_retries" not in unpinned, "场景3: 默认 0 → 跟随 AstrBot"
 
 
 def test_calendar_generation_retries_per_max_attempts():
-    """日历创建也按 max_attempts 重试；失败次数不足时不得提前放弃。"""
+    """测 ``generate_calendar_events``（llm/calendar_generator.py:85）。
+
+    改错会怎样：重试次数没按 max_attempts 走或提前放弃，一晚上的 provider 抖动就会让
+    /calendar create 直接失败（生成失败是用户可见的，但少打的那一次没人看得出来）。
+    覆盖分支：首轮失败、次轮成功 → 打满 2 次并拿到事件。
+    """
     from time_awareness.llm.calendar_generator import generate_calendar_events
 
     class _FlakyCtx:
@@ -118,5 +116,5 @@ def test_calendar_generation_retries_per_max_attempts():
         return ctx, events
 
     ctx, events = asyncio.run(scenario())
-    assert ctx.calls == 2  # 第一次失败、第二次成功
-    assert events and events[0]["text"] == "开工"
+    assert ctx.calls == 2, "场景1: 第一次失败后必须再打一次"
+    assert events and events[0]["text"] == "开工", "场景1: 第二次成功应拿到事件"

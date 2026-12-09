@@ -501,6 +501,18 @@
         "default": false,
         "hint": "注入当日事项；无事项不注入"
       },
+      "allow_ai_write": {
+        "description": "✍️ 允许 AI 记录日历事项",
+        "type": "bool",
+        "default": false,
+        "hint": "开启后角色可以自行判断把有意义的日子写进日历（生日、纪念日、约定、每年固定活动）；只记明确的月日，「过几天」「下周」这类说法不会折算成具体日期"
+      },
+      "write_requires_admin": {
+        "description": "🔒 仅管理员可让 AI 记录",
+        "type": "bool",
+        "default": false,
+        "hint": "开启后只有管理员的要求才会写入日历；普通成员的要求会被拒绝并记日志"
+      },
       "ai_generate_provider_id": {
         "description": "🤖 日历生成使用的模型",
         "type": "string",

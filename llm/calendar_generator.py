@@ -16,6 +16,18 @@ _MAX_EVENT_TEXT_LENGTH = 200
 _MONTH_MAX_DAYS = {4: 30, 6: 30, 9: 30, 11: 30, 2: 29}
 
 
+def _coerce_repeat(value) -> int:
+    """把模型给的 repeat 归一到两档：0＝仅当年，-1＝每年。
+
+    缺省、非整数、以及旧的 1-4（从基准年起再额外重复 N 年）一律按每年处理；
+    其余非 0 的取值也归 -1，避免「只在某一年」的窄语义被脏值静默放大。
+    """
+    try:
+        return 0 if int(value) == 0 else -1
+    except (TypeError, ValueError):
+        return -1
+
+
 def _coerce_event(raw: dict) -> Optional[dict]:
     """将单条原始事项粗规整为 ``{month, day, text, repeat}``。"""
     if not isinstance(raw, dict):
@@ -35,10 +47,7 @@ def _coerce_event(raw: dict) -> Optional[dict]:
     if not (1 <= month <= 12 and 1 <= day <= _MONTH_MAX_DAYS.get(month, 31)):
         return None
 
-    try:
-        repeat = int(raw.get("repeat", -1))
-    except (TypeError, ValueError):
-        repeat = -1
+    repeat = _coerce_repeat(raw.get("repeat", -1))
 
     event = {"month": month, "day": day, "text": text, "repeat": repeat}
 

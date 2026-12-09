@@ -1,4 +1,8 @@
-"""时间表内存存储：仅持事项副本与匹配/拼接纯逻辑，不做 IO；repeat 语义见 normalize_repeat。"""
+"""时间表内存存储：仅持事项副本与匹配/拼接纯逻辑，不做 IO。
+
+``repeat`` 只有两档：``-1``＝永久（每年这一天都出现）、``0``＝仅当年（只在 ``year`` 那一年出现）。
+旧的 ``1-4``（从基准年起再额外重复 N 年）已取消，读取时按永久处理，见 ``normalize_repeat``。
+"""
 
 import calendar as _cal
 
@@ -7,7 +11,8 @@ from ..log import logger, tag
 
 REPEAT_NONE = 0
 REPEAT_FOREVER = -1
-MAX_FINITE_REPEAT = 4
+# 已取消的旧档位：1-4 表示「从基准年起再额外重复 N 年」，存量数据读到即按永久处理
+LEGACY_FINITE_REPEATS = frozenset({1, 2, 3, 4})
 
 _MONTH_MAX_DAYS = {
     1: 31, 2: 29, 3: 31, 4: 30, 5: 31, 6: 30,
@@ -36,28 +41,34 @@ def valid_month_day(month: int, day: int, year: int | None = None) -> bool:
 
 
 def normalize_repeat(repeat) -> int:
-    """将任意输入规整为合法的 repeat 取值。非法 / 越界值回退为 ``REPEAT_NONE``。"""
+    """将任意输入规整为两档 repeat 取值：``REPEAT_FOREVER``（每年）或 ``REPEAT_NONE``（仅当年）。
+
+    旧的 1–4（从基准年起再额外重复 N 年）已取消，读到即按永久处理并记 DEBUG，不静默改成
+    「仅当年」；其它非法 / 越界值仍回退为 ``REPEAT_NONE``。
+    """
     try:
         value = int(repeat)
     except (TypeError, ValueError):
         return REPEAT_NONE
     if value == REPEAT_FOREVER:
         return REPEAT_FOREVER
-    if 0 <= value <= MAX_FINITE_REPEAT:
-        return value
+    if value in LEGACY_FINITE_REPEATS:
+        logger.debug(
+            f"{tag()} repeat={value} 为旧的「连续 {value + 1} 年」写法，已按永久（每年）处理"
+        )
+        return REPEAT_FOREVER
     return REPEAT_NONE
 
 
 def event_active_in_year(event: dict, year: int) -> bool:
-    """判断事项在指定年份是否生效（按 repeat 规则）。"""
-    repeat = normalize_repeat(event.get("repeat", REPEAT_NONE))
-    if repeat == REPEAT_FOREVER:
+    """判断事项在指定年份是否生效：永久每年都生效，仅当年只在基准年生效。"""
+    if normalize_repeat(event.get("repeat", REPEAT_NONE)) == REPEAT_FOREVER:
         return True
     try:
         base_year = int(event.get("year"))
     except (TypeError, ValueError):
         return False
-    return base_year <= year <= base_year + repeat
+    return year == base_year
 
 
 class CalendarStore:

@@ -497,6 +497,9 @@ class DailyScheduleGeneration:
                 valid=valid,
                 prompt_hint=self._judge_hint(
                     enhanced,
+                    now=now,
+                    sensors=sensors,
+                    forecast=forecast,
                     continuity_enabled=policy.state_continuity_enabled,
                 ),
                 max_concurrent_llm=policy.max_concurrent_llm,
@@ -576,16 +579,51 @@ class DailyScheduleGeneration:
                 await self._gate.release()
         return None, calls
 
-    @staticmethod
     def _judge_hint(
+        self,
         enhanced: EnhancedContext,
         *,
+        now=None,
+        sensors: dict | None = None,
+        forecast: dict | None = None,
         continuity_enabled: bool = True,
     ) -> str:
-        """把角色状态交给 judge 按「候选结构 ↔ 边界状态」评审；连续性关闭时返回空串。"""
-        if not continuity_enabled:
-            return ""
+        """评审输入：生成端拿到的日期/世界观/传感器/天气一并交给 judge，否则「自然度」无从判断。"""
         parts = []
+        if now is not None:
+            timezone = (
+                str(now.tzinfo) if now.tzinfo is not None else str(now.astimezone().tzinfo or "system-local")
+            )
+            parts.append(
+                json_block(
+                    "DATE_CONTEXT",
+                    {
+                        "local_date": now.date().isoformat(),
+                        "weekday": now.strftime("%A"),
+                        "timezone": timezone,
+                    },
+                )
+            )
+        worldview = str(self._generation_config().get("worldview", "") or "").strip()
+        if worldview:
+            parts.append(json_block("WORLDVIEW", {"content": self._safe_reference(worldview)}))
+        if sensors:
+            parts.append(json_block("SENSORS", sensors))
+        if forecast:
+            parts.append(
+                json_block(
+                    "WEATHER_FORECAST",
+                    {
+                        "date": self._safe_reference(forecast.get("fxDate", ""), limit=10),
+                        "text_day": self._safe_reference(forecast.get("textDay", ""), limit=40),
+                        "text_night": self._safe_reference(forecast.get("textNight", ""), limit=40),
+                        "temp_max": self._safe_reference(forecast.get("tempMax", ""), limit=10),
+                        "temp_min": self._safe_reference(forecast.get("tempMin", ""), limit=10),
+                    },
+                )
+            )
+        if not continuity_enabled:
+            return "\n\n".join(parts)
         if enhanced.today_boundary:
             parts.append(
                 json_block(
@@ -738,12 +776,18 @@ class DailyScheduleGeneration:
             return {}
         previous = (enhanced.previous_day_state or {}).get("boundary_state") or {}
         filled = dict(boundary)
+        inherited = []
         for key in (
             "energy", "sleep_debt", "focus", "social_energy", "motivation",
-            "physical_state", "daily_theme", "daily_style", "unfinished_plans",
+            "physical_state", "daily_theme", "daily_style",
         ):
             if key not in filled:
                 filled[key] = previous.get(key) if previous else None
+                if previous:
+                    inherited.append(key)
+        if inherited:
+            # 提示词要求全量输出；走到这里说明模型漏字段，沿用上次值要留痕
+            logger.debug(f"{tag()} 边界状态缺字段，沿用上次值：{', '.join(inherited)}")
         return filled
 
     def _build_boundary_prompt(

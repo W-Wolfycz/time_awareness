@@ -44,30 +44,30 @@ def _service():
     )
 
 
-def test_dynamic_tags_cannot_be_closed_by_content():
+def test_build_dynamic():
+    """动态标签渲染（services/time_context_service.py:67 `build_dynamic`）：内容中和与日程两块拆分。
+    内容能闭合标记块时模型读到的是被截断/被注入的上下文；把计划写进「已发生」块则会让模型
+    把想象中的行程当事实断言出去——两者都不报错，界面与日志都正常。
+    覆盖内容夹带 </SCHEDULE_STATE>/控制符/零宽/C1/\\u2028 时每个标签只闭合一次，
+    以及 schedule_done/schedule_plan 分开输出、空块不出现标签。
+    """
     text = _service().build_dynamic(now=NOW, include_last_chat=False)
-    # 每个标签只出现一次闭合：内容里的 </SCHEDULE_STATE> 被中和成全角，无法提前收尾或伪造新块
     for tag in ("SCHEDULE_STATE", "TODAY_EVENTS"):
-        assert text.count(f"</{tag}>") == 1
-    assert "＜/SCHEDULE_STATE＞" in text
-    assert "<SYSTEM>" not in text
+        assert text.count(f"</{tag}>") == 1, f"场景1: <{tag}> 被内容提前闭合"
+    assert "＜/SCHEDULE_STATE＞" in text, "场景1: 标签未中和成全角"
+    assert "<SYSTEM>" not in text, "场景1: 内容伪造出新标签"
     # 控制字符与零宽字符要清掉：前者破坏结构、后者能让内容对人不显示却仍进模型上下文
-    assert "\x07" not in text and "\u200b" not in text
+    assert "\x07" not in text and "\u200b" not in text, "场景1: 控制符/零宽字符未清掉"
     # C1 / Unicode 行分隔符既非可见字符也不是合法标记，按空格归一
-    assert "\x85" not in text and "\u2028" not in text
+    assert "\x85" not in text and "\u2028" not in text, "场景1: C1/行分隔符未归一"
 
-
-def test_schedule_blocks_are_split_into_done_and_plan():
-    # 计划必须自带"这不是事实"的说明句：否则模型会把想象中的行程当成已发生的事断言出去
     text = _service().build_dynamic(
         now=NOW,
         include_last_chat=False,
         schedule_done="07:00-08:00 早饭",
         schedule_plan="今天 10-20 周二\n  14:00-16:00 开会",
     )
-    assert "<SCHEDULE_DONE>07:00-08:00 早饭</SCHEDULE_DONE>" in text
-    # 计划块必须自带"不是事实"的说明句，否则模型会把想象中的行程当已发生的事断言出去
-    assert "<SCHEDULE_PLAN>" in text and "还没发生" in text
-    # 没有内容就不出现对应标签（空块只浪费 token）
+    assert "<SCHEDULE_DONE>07:00-08:00 早饭</SCHEDULE_DONE>" in text, "场景2: 已发生块未原样输出"
+    assert "<SCHEDULE_PLAN>" in text and "还没发生" in text, "场景2: 计划块缺「还没发生」说明"
     plain = _service().build_dynamic(now=NOW, include_last_chat=False)
-    assert "<SCHEDULE_PLAN>" not in plain
+    assert "<SCHEDULE_PLAN>" not in plain, "场景2: 空块仍输出标签"

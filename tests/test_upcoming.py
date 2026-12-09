@@ -1,4 +1,4 @@
-"""未来 N 天预告：天数规整、日期序列与注入接线。
+"""未来 N 天预告：天数规整与逐日渲染的静默失效防护。
 
 预告文本只作为临时 prompt 片段存在，运行期没有人会去读它——写错了不报错、界面也正常，
 只表现为模型答错「明天/后天」的安排，所以这里守的是这几类静默失效。
@@ -55,17 +55,24 @@ def _collector(config, store=None, workday=None):
 
 
 def test_normalize_upcoming_days_clamps_to_safety_cap():
-    # 上限失效=每轮 prompt 无限膨胀；非法值失效=用户填了却没生效
-    assert normalize_upcoming_days(0) == 0
-    assert normalize_upcoming_days(-3) == 0
-    assert normalize_upcoming_days(None) == 0
-    assert normalize_upcoming_days("x") == 0
-    assert normalize_upcoming_days(3) == 3
-    assert normalize_upcoming_days(UPCOMING_MAX_DAYS + 1) == UPCOMING_MAX_DAYS
+    """天数规整（domain/upcoming.py:16 `normalize_upcoming_days`）：非法值归 0、超上限按安全上限截断。
+    上限失效=每轮 prompt 无限膨胀；非法值失效=用户填了却没生效，两者都没有报错。
+    覆盖 0、负数、None、非数字串、正常值与上限 +1 六种输入。
+    """
+    assert normalize_upcoming_days(0) == 0, "0 未归零"
+    assert normalize_upcoming_days(-3) == 0, "负数未归零"
+    assert normalize_upcoming_days(None) == 0, "None 未归零"
+    assert normalize_upcoming_days("x") == 0, "非数字串未归零"
+    assert normalize_upcoming_days(3) == 3, "正常值被改写"
+    assert normalize_upcoming_days(UPCOMING_MAX_DAYS + 1) == UPCOMING_MAX_DAYS, "超上限未截断"
 
 
-def test_upcoming_text_reads_configured_days_and_events():
-    # 配置键读错/事件没拼进去/相对日名错位：注入照常发出但内容为空或指错天，无可见症状
+def test_upcoming_text():
+    """预告文本（services/time_facts_service.py:200 `upcoming_text`）：天数、相对日名与事项段的拼接。
+    配置键读错、事项没拼进去、或把「年份不完整」写成「无事项」，注入照常发出但内容为空或
+    指错天，模型会据此断言明天的安排。覆盖天数与事件拼接、内置事件与年份不完整整段省略、
+    日历关闭既不泄漏也不声称无事项、传感器单日抛错不连累整块。
+    """
     store = CalendarStore()
     store.set_events([EVENT])
     config = {
@@ -78,28 +85,27 @@ def test_upcoming_text_reads_configured_days_and_events():
         "后天 09-27 工作日（周日）：无事项",
         "大后天 09-28 节假日（周一）：无事项",
         "09-29 工作日（周二）：无事项",
-    ]
-    assert _collector({"time_awareness": {}}, store).upcoming_text(now=NOW) == ""
+    ], "场景1: 天数、相对日名或事项拼接错位"
+    assert _collector({"time_awareness": {}}, store).upcoming_text(now=NOW) == "", (
+        "场景1: 未配置天数仍输出预告"
+    )
 
-
-def test_upcoming_reports_builtin_events_and_withholds_incomplete_years():
-    # 年份不完整时写「无事项」=把「不知道」当成「没有」，模型会断言元旦没安排
-    store = CalendarStore()
-    store.set_builtin_events([BUILTIN_EVENT])
-    config = {
+    builtin = CalendarStore()
+    builtin.set_builtin_events([BUILTIN_EVENT])
+    builtin_config = {
         "time_awareness": {"upcoming_days": 2},
         "calendar": {"enable_calendar": True, "builtin_event_categories": ["legal_holidays"]},
     }
-    assert _collector(config, store).upcoming_text(now=NOW).splitlines() == [
+    assert _collector(builtin_config, builtin).upcoming_text(now=NOW).splitlines() == [
         "明天 09-26 节假日（周六）：无事项",
         "后天 09-27 工作日（周日）：中秋节假期",
-    ]
-    # 跨年：库只有 2026，2027 的行整段省略事项
+    ], "场景2: 内置事件未拼进预告"
+    # 跨年：库只有 2026，2027 的行整段省略事项（不能把「不知道」写成「无事项」）
     year_end = NOW.replace(month=12, day=31)
-    assert _collector(config, store).upcoming_text(now=year_end).splitlines() == [
+    assert _collector(builtin_config, builtin).upcoming_text(now=year_end).splitlines() == [
         "明天 01-01 工作日（周五）",
         "后天 01-02 节假日（周六）",
-    ]
+    ], "场景2: 年份不完整时仍断言事项"
     # 只生成了部分启用分类（chinese_calendar 未覆盖该年 → 无法定节假日）同样不完整
     partial = CalendarStore()
     partial.set_builtin_events([{**BUILTIN_EVENT, "year": 2027, "month": 1, "day": 1}])
@@ -112,26 +118,25 @@ def test_upcoming_reports_builtin_events_and_withholds_incomplete_years():
     }
     assert _collector(partial_config, partial).upcoming_text(now=year_end).splitlines() == [
         "明天 01-01 工作日（周五）",
-    ]
+    ], "场景2: 分类不完整时仍断言事项"
 
+    disabled_store = CalendarStore()
+    disabled_store.set_events([EVENT])
+    disabled = {
+        "time_awareness": {"upcoming_days": 1},
+        "calendar": {"enable_calendar": False},
+    }
+    assert _collector(disabled, disabled_store).upcoming_text(now=NOW) == "明天 09-26 节假日（周六）", (
+        "场景3: 日历关闭时泄漏了事件或凭空声称无事项"
+    )
 
-def test_upcoming_withholds_events_when_calendar_disabled():
-    # 绕过日历总开关=未启用的日历数据泄漏进 prompt；关闭时也不能凭空声称「无事项」
-    store = CalendarStore()
-    store.set_events([EVENT])
-    config = {"time_awareness": {"upcoming_days": 1}, "calendar": {"enable_calendar": False}}
-    assert _collector(config, store).upcoming_text(now=NOW) == "明天 09-26 节假日（周六）"
-
-
-def test_upcoming_survives_a_failing_sensor_day():
-    # 传感器单日抛错若连累整块标签消失，用户只看到「配置开了却没生效」
-    config = {
+    flaky = {
         "time_awareness": {"upcoming_days": 3},
         "calendar": {"enable_calendar": True, "builtin_event_categories": []},
     }
-    lines = _collector(config, workday=_FlakyWorkday()).upcoming_text(now=NOW).splitlines()
+    lines = _collector(flaky, workday=_FlakyWorkday()).upcoming_text(now=NOW).splitlines()
     assert lines == [
         "明天 09-26 节假日（周六）：无事项",
         "后天 09-27：无事项",
         "大后天 09-28 节假日（周一）：无事项",
-    ]
+    ], "场景4: 单日传感器抛错连累整块预告"
